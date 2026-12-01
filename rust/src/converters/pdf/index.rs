@@ -165,6 +165,89 @@ fn group_extent(boxes: &[TextBox], margin: f64) -> GroupExtent {
     }
 }
 
+/// How far outside a group's text a rule may lie and still be the
+/// frame of a table inside the group.
+const FRAME_REACH: f64 = 40.0;
+
+/// Narrowest gap between two vertical rules that can hold a column.
+const MIN_COLUMN_WIDTH: f64 = 8.0;
+
+/// The page rules a group's tables are built from.
+///
+/// A rule must overlap the group in BOTH axes: stacked slices share
+/// x-ranges, and an x-only filter would duplicate table rules into every
+/// slice. The one exception is the outer wall of a grid's edge column.
+/// Text sits inset from the frame, so that wall can fall just beyond
+/// the text extent, leaving the column with one wall and its cells
+/// outside the grid. The wall belongs to the group when it closes the
+/// end of an overlapping rule and walls in text beside a column that is
+/// itself walled in: it completes a grid, it does not start one.
+fn group_segments(segments: &[Segment], boxes: &[TextBox], extent: &GroupExtent) -> Vec<Segment> {
+    const JOIN_TOLERANCE: f64 = 1.5;
+    let overlaps = |seg: &Segment, reach: f64| {
+        seg.x1.max(seg.x2) >= extent.x_min - reach
+            && seg.x1.min(seg.x2) <= extent.x_max + reach
+            && seg.y1.max(seg.y2) >= extent.y_min - reach
+            && seg.y1.min(seg.y2) <= extent.y_max + reach
+    };
+    let inside: Vec<&Segment> = segments.iter().filter(|seg| overlaps(seg, 0.0)).collect();
+    // Does an end of `rule` lie on `edge`?
+    let closes = |edge: &Segment, rule: &Segment| {
+        [(rule.x1, rule.y1), (rule.x2, rule.y2)]
+            .iter()
+            .any(|&(x, y)| {
+                x >= edge.x1.min(edge.x2) - JOIN_TOLERANCE
+                    && x <= edge.x1.max(edge.x2) + JOIN_TOLERANCE
+                    && y >= edge.y1.min(edge.y2) - JOIN_TOLERANCE
+                    && y <= edge.y1.max(edge.y2) + JOIN_TOLERANCE
+            })
+    };
+    // Is there text between two vertical rules, level with both?
+    let walls_in_text = |a: &Segment, b: &Segment| {
+        let (x_lo, x_hi) = (a.x1.min(b.x1), a.x1.max(b.x1));
+        let y_lo = a.y1.min(a.y2).max(b.y1.min(b.y2));
+        let y_hi = a.y1.max(a.y2).min(b.y1.max(b.y2));
+        boxes.iter().any(|tb| {
+            let mid_y = (tb.bounds.top + tb.bounds.bottom) / 2.0;
+            tb.bounds.left >= x_lo && tb.bounds.right <= x_hi && mid_y >= y_lo && mid_y <= y_hi
+        })
+    };
+    // The grid's two outermost walls on the edge's side, nearest first:
+    // the edge column's inner wall and the wall behind that one.
+    let is_edge_wall = |seg: &Segment| {
+        if !seg.is_vertical()
+            || overlaps(seg, 0.0)
+            || !overlaps(seg, FRAME_REACH)
+            || !inside
+                .iter()
+                .any(|rule| rule.is_horizontal() && closes(seg, rule))
+        {
+            return false;
+        }
+        let mut walls: Vec<&Segment> = inside
+            .iter()
+            .filter(|wall| {
+                wall.is_vertical()
+                    && wall.y1.max(wall.y2) > seg.y1.min(seg.y2)
+                    && wall.y1.min(wall.y2) < seg.y1.max(seg.y2)
+            })
+            .copied()
+            .collect();
+        walls.sort_by(|a, b| (a.x1 - seg.x1).abs().total_cmp(&(b.x1 - seg.x1).abs()));
+        // A double rule, or the frames of two abutting boxes, is one wall.
+        walls.dedup_by(|a, b| (a.x1 - b.x1).abs() < MIN_COLUMN_WIDTH);
+        match walls.as_slice() {
+            [inner, behind, ..] => walls_in_text(seg, inner) && walls_in_text(inner, behind),
+            _ => false,
+        }
+    };
+    segments
+        .iter()
+        .filter(|seg| overlaps(seg, 0.0) || is_edge_wall(seg))
+        .cloned()
+        .collect()
+}
+
 /// A ruled table can leave one detached value or status group beside an
 /// otherwise full-width page. That is not a page column.
 ///
@@ -403,25 +486,7 @@ impl Converter for PdfConverter {
 
                 let mut column_markdowns: Vec<String> = Vec::new();
                 for (gi, col_boxes) in layout.columns.iter().enumerate() {
-                    let extent = &extents[gi];
-                    // Segments must overlap the group in BOTH axes —
-                    // stacked slices share x-ranges, and an x-only filter
-                    // would duplicate table rules into every slice.
-                    let col_segments: Vec<Segment> = page
-                        .segments
-                        .iter()
-                        .filter(|seg| {
-                            let seg_x_min = seg.x1.min(seg.x2);
-                            let seg_x_max = seg.x1.max(seg.x2);
-                            let seg_y_min = seg.y1.min(seg.y2);
-                            let seg_y_max = seg.y1.max(seg.y2);
-                            seg_x_max >= extent.x_min
-                                && seg_x_min <= extent.x_max
-                                && seg_y_max >= extent.y_min
-                                && seg_y_min <= extent.y_max
-                        })
-                        .cloned()
-                        .collect();
+                    let col_segments = group_segments(&page.segments, col_boxes, &extents[gi]);
 
                     let md = process_column(col_boxes, &col_segments, &group_images[gi]);
                     if !md.is_empty() {
@@ -471,6 +536,98 @@ mod tests {
             y_min,
             y_max,
         }
+    }
+
+    fn rule(x1: f64, y1: f64, x2: f64, y2: f64) -> Segment {
+        Segment {
+            id: String::new(),
+            x1,
+            y1,
+            x2,
+            y2,
+        }
+    }
+
+    fn cell(id: &str, left: f64, right: f64, top: f64) -> TextBox {
+        let mut tb = layout_box(id, left, right);
+        tb.bounds.top = top;
+        tb.bounds.bottom = top - 10.0;
+        tb
+    }
+
+    /// A two-column grid whose text starts 16pt inside its left frame:
+    /// rows ruled from x=24 to x=160, walls at 24, 80 and 160.
+    fn inset_grid() -> (Vec<TextBox>, Vec<Segment>) {
+        let boxes = vec![
+            cell("amount-1", 40.0, 70.0, 580.0),
+            cell("label-1", 100.0, 150.0, 580.0),
+            cell("amount-2", 40.0, 70.0, 560.0),
+            cell("label-2", 100.0, 150.0, 560.0),
+        ];
+        let rules = vec![
+            rule(24.0, 590.0, 160.0, 590.0),
+            rule(24.0, 545.0, 160.0, 545.0),
+            rule(24.0, 545.0, 24.0, 590.0),
+            rule(80.0, 545.0, 80.0, 590.0),
+            rule(160.0, 545.0, 160.0, 590.0),
+        ];
+        (boxes, rules)
+    }
+
+    fn walls(segments: &[Segment]) -> Vec<f64> {
+        let mut xs: Vec<f64> = segments
+            .iter()
+            .filter(|s| s.is_vertical())
+            .map(|s| s.x1)
+            .collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    }
+
+    #[test]
+    fn a_group_keeps_the_outer_wall_of_its_grids_edge_column() {
+        let (boxes, rules) = inset_grid();
+        let kept = group_segments(&rules, &boxes, &group_extent(&boxes, 10.0));
+        assert_eq!(walls(&kept), [24.0, 80.0, 160.0]);
+    }
+
+    #[test]
+    fn a_wall_outside_the_text_does_not_start_a_grid() {
+        // No text between the edge and the inner wall: nothing to wall in.
+        let (mut boxes, rules) = inset_grid();
+        for tb in boxes.iter_mut().filter(|tb| tb.id.starts_with("amount")) {
+            tb.bounds.right = 100.0;
+        }
+        let kept = group_segments(&rules, &boxes, &group_extent(&boxes, 10.0));
+        assert_eq!(walls(&kept), [80.0, 160.0]);
+
+        // The row rules stop short of it: it closes nothing.
+        let (boxes, mut rules) = inset_grid();
+        for s in rules.iter_mut().filter(|s| s.is_horizontal()) {
+            s.x1 = 30.0;
+        }
+        let kept = group_segments(&rules, &boxes, &group_extent(&boxes, 10.0));
+        assert_eq!(walls(&kept), [80.0, 160.0]);
+
+        // A frame around text with no walled column beside the edge one:
+        // the frame's own interior is reconstructed from the text.
+        let (boxes, mut rules) = inset_grid();
+        rules.retain(|s| !(s.is_vertical() && s.x1 == 80.0));
+        let kept = group_segments(&rules, &boxes, &group_extent(&boxes, 10.0));
+        assert_eq!(walls(&kept), [160.0]);
+
+        // Far beyond the text, a rule is another object's.
+        let (boxes, mut rules) = inset_grid();
+        for s in rules.iter_mut().filter(|s| s.x1.min(s.x2) == 24.0) {
+            if s.is_vertical() {
+                s.x1 = -30.0;
+                s.x2 = -30.0;
+            } else {
+                s.x1 = -30.0;
+            }
+        }
+        let kept = group_segments(&rules, &boxes, &group_extent(&boxes, 10.0));
+        assert_eq!(walls(&kept), [80.0, 160.0]);
     }
 
     #[test]

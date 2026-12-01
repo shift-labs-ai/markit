@@ -5,6 +5,7 @@
 //!   pdf-lib payroll output sets it) keeps every word and space
 //! - a table ruled by rows alone stays one table, while rules that only
 //!   cross a page gutter leave two columns of prose in reading order
+//! - a row-ruled table beside a block of text is read as one unit
 //! - cells of a ruled table running over several pages survive running
 //!   header removal, and running headers still go
 //!
@@ -209,6 +210,53 @@ fn ruled_label_amount_table_is_not_split_into_columns() {
     let md = convert(&build_pdf(595.0, 842.0, &[content]));
     assert!(md.contains("| Service B | USD 20.00 |"), "{md}");
     assert!(md.contains("| Charges | USD 16.95 |"), "{md}");
+}
+
+/// An invoice header: the billing address on the left and, beside it,
+/// a summary table ruled by rows. Their lines do not share baselines,
+/// so read across the page they interleave; each is read whole.
+#[test]
+fn ruled_summary_beside_an_address_reads_as_two_blocks() {
+    let mut c = text(40.0, 790.0, 18.0, "Tax Invoice");
+    c.push_str(&text(
+        40.0,
+        770.0,
+        8.0,
+        "Questions about this bill go to the billing desk of Example Corp.",
+    ));
+    let address = [
+        "Account number:",
+        "Example Corp",
+        "ATTN: A. Person",
+        "4 Example Street",
+        "Springfield, 12345",
+    ];
+    for (i, line) in address.iter().enumerate() {
+        c.push_str(&text(36.0, 652.0 - 14.0 * i as f64, 10.0, line));
+    }
+    c.push_str(&text(250.0, 660.0, 14.0, "Summary"));
+    let rows = [
+        ("Invoice number:", "INV-0042"),
+        ("Invoice date:", "September 1"),
+        ("Total amount", "USD 42.00"),
+        ("Total tax", "USD 6.41"),
+    ];
+    for (i, (label, value)) in rows.iter().enumerate() {
+        let y = 637.0 - 19.0 * i as f64;
+        c.push_str(&hrule(245.0, 559.0, y + 13.0));
+        c.push_str(&text(250.0, y, 10.0, label));
+        c.push_str(&text(500.0, y, 10.0, value));
+    }
+    let md = convert(&build_pdf(595.0, 842.0, &[c]));
+    let address_md = address.join("\n\n");
+    assert!(md.contains(&address_md), "address interleaved:\n{md}");
+    for (label, value) in rows {
+        assert!(md.contains(&format!("| {label} | {value} |")), "{md}");
+    }
+    assert!(
+        md.find("Springfield").unwrap() < md.find("Summary").unwrap(),
+        "{md}"
+    );
 }
 
 /// A ruled table continuing over five pages: its first rows sit in the
