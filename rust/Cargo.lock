@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "markit"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
