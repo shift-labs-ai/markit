@@ -33,6 +33,20 @@ pub struct Segment {
     pub y2: f64,
 }
 
+impl Segment {
+    /// Axis tolerance, in points, for page-layout decisions. Grid
+    /// construction applies its own, tighter one.
+    const LAYOUT_AXIS_TOLERANCE: f64 = 1.0;
+
+    pub(crate) fn is_horizontal(&self) -> bool {
+        (self.y1 - self.y2).abs() <= Self::LAYOUT_AXIS_TOLERANCE
+    }
+
+    pub(crate) fn is_vertical(&self) -> bool {
+        (self.x1 - self.x2).abs() <= Self::LAYOUT_AXIS_TOLERANCE
+    }
+}
+
 /// A single cell in a resolved table grid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableCell {

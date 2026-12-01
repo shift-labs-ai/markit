@@ -594,7 +594,10 @@ impl<'a> Interp<'a> {
         .mul(self.ts.tm)
         .mul(self.ctm);
 
-        let size_dev = self.ts.size * self.ts.tm.mul(self.ctm).y_scale();
+        // Tf size may be negative (mirrored glyphs, usually cancelled by a
+        // negative Tz or a flipped CTM); the visual size is its magnitude.
+        let size_dev = (self.ts.size * self.ts.tm.mul(self.ctm).y_scale()).abs();
+        let size_abs = self.ts.size.abs();
         // One byte of input ≈ one byte of UTF-8 output for simple fonts;
         // pre-sizing avoids the realloc ladder on every text operator.
         let mut text = String::with_capacity(bytes.len());
@@ -671,7 +674,7 @@ impl<'a> Interp<'a> {
             if text.len() != pre_len {
                 let piece = &text.as_bytes()[pre_len..];
                 if piece == b" " {
-                    if advance - pre_adv > 0.75 * self.ts.size {
+                    if (advance - pre_adv).abs() > 0.75 * size_abs {
                         if pre_len > 0 {
                             split_marks.push((pre_len, pre_adv, text.len(), advance));
                         }
@@ -734,7 +737,19 @@ impl<'a> Interp<'a> {
         }
         .mul(self.ts.tm);
 
-        let advance_em = advance / self.ts.size.max(1e-9);
+        // The advance in em, signed so that a negative Tf or Tz puts the
+        // box on the side the glyphs went. `trm` scales x by Tfs·Th and y
+        // by Tfs, so the vertical advance divides by Tfs and the
+        // horizontal one by Tfs and the SIGN of Th. Th's magnitude stays
+        // in: `advance` already carries it, so the box is the glyph run's
+        // width times |Th|, and the layout thresholds downstream are
+        // tuned to those widths (OCR text layers set Tz near 80).
+        let em_scale = if font.vertical {
+            self.ts.size
+        } else {
+            self.ts.size * self.ts.h_scale.signum()
+        };
+        let advance_em = advance / em_scale;
         let (box_x0, box_y0, box_x1, box_y1) = if font.vertical {
             trm.rect_bbox(0.0, -advance_em, 1.0, 1.0)
         } else {
@@ -781,14 +796,13 @@ impl<'a> Interp<'a> {
 
         // Emit one item per multi-space-separated part, each with its
         // own advance-range geometry.
-        let size = self.ts.size.max(1e-9);
         let mut seg_len = 0usize;
         let mut seg_adv = 0.0f64;
         let emit = |items: &mut Vec<RawItem>, t: &str, a0: f64, a1: f64| {
             if t.trim().is_empty() {
                 return;
             }
-            let (x0, y0, x1, y1) = trm.rect_bbox(a0 / size, -0.20, a1 / size, 1.0);
+            let (x0, y0, x1, y1) = trm.rect_bbox(a0 / em_scale, -0.20, a1 / em_scale, 1.0);
             items.push(RawItem {
                 text: t.to_string(),
                 x: x0,

@@ -384,6 +384,36 @@ fn heading_prefix(font_size: f64, body_font_size: f64, is_bold: bool) -> &'stati
     ""
 }
 
+/// A line of decimal amounts rather than words: every token is a number
+/// and one is an amount (`1250.00`), or at least two amounts make up
+/// half the line or more (`Net 1250.00 310.25`). Forms set totals larger
+/// than body text; they are values, not headings.
+///
+/// Deliberately narrow: a lone numeral (`3`), a year, a date or a
+/// numbered title may be a real heading and is left to the size rule.
+fn is_line_of_amounts(text: &str) -> bool {
+    let is_number = |t: &str| {
+        t.chars().any(|c| c.is_ascii_digit())
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || ".,-+%()$€£₪".contains(c))
+    };
+    // Two fraction digits: money and percentages, not `1.2` or `v2.1`.
+    let is_amount = |t: &str| {
+        let digits = t.trim_end_matches(|c: char| !c.is_ascii_digit()).as_bytes();
+        let n = digits.len();
+        is_number(t)
+            && n >= 3
+            && matches!(digits[n - 3], b'.' | b',')
+            && digits[n - 2].is_ascii_digit()
+    };
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let amounts = tokens.iter().filter(|t| is_amount(t)).count();
+    if amounts == 0 {
+        return false;
+    }
+    tokens.iter().all(|t| is_number(t)) || (amounts >= 2 && amounts * 2 >= tokens.len())
+}
+
 // ---------------------------------------------------------------------------
 // Block merging
 // ---------------------------------------------------------------------------
@@ -538,7 +568,11 @@ pub fn render_page_content(
 
     // Free text lines, including headings: math runs render as $LaTeX$.
     for line in group_free_text_into_lines(free_text_boxes) {
-        let prefix = heading_prefix(line.font_size, body_fs, line.is_bold);
+        let prefix = if is_line_of_amounts(&line.text) {
+            ""
+        } else {
+            heading_prefix(line.font_size, body_fs, line.is_bold)
+        };
         let content = super::math::render_line_with_math(&line.text, greek_prose, escape_free_text);
         blocks.push(ContentBlock {
             top_y: line.top_y,
@@ -962,6 +996,57 @@ mod tests {
         ];
         let result = render_page_content(&boxes, &[], &[], None);
         assert!(result.contains("# Big Title"));
+    }
+
+    #[test]
+    fn large_amount_lines_are_not_headings() {
+        reset_id();
+        let boxes = vec![
+            bx_font("Body text", 400.0, 9.0),
+            bx_font("More body text", 380.0, 9.0),
+            bx_font("Still body text", 360.0, 9.0),
+            bx_font("Body text again", 340.0, 9.0),
+            bx_font("And again", 320.0, 9.0),
+            bx_font("And once more", 300.0, 9.0),
+            bx_font("1250.00", 600.0, 20.0),
+            bx_font("סכום 310.25 94.10", 560.0, 14.0),
+            bx_font("2024 Annual Report", 520.0, 20.0),
+            bx_font("3", 480.0, 20.0),
+            bx_font("March 21, 2023", 440.0, 20.0),
+        ];
+        let result = render_page_content(&boxes, &[], &[], None);
+        assert!(!result.contains("# 1250.00"), "{result}");
+        assert!(!result.contains("# סכום"), "{result}");
+        assert!(result.contains("# 2024 Annual Report"), "{result}");
+        // Numerals and dates keep the size rule's verdict.
+        assert!(result.contains("# 3"), "{result}");
+        assert!(result.contains("# March 21, 2023"), "{result}");
+    }
+
+    #[test]
+    fn only_decimal_amounts_make_a_line_of_amounts() {
+        assert!(is_line_of_amounts("1250.00"));
+        assert!(is_line_of_amounts(".00"));
+        assert!(is_line_of_amounts("1,250.00 310.25"));
+        assert!(is_line_of_amounts("Net 1250.00 310.25"));
+        assert!(is_line_of_amounts("12,50%"));
+        assert!(is_line_of_amounts("310.25₪ (94.10)"));
+        for heading in [
+            "3",
+            "12",
+            "5.",
+            "1.2",
+            "2023",
+            "Chapter 1",
+            "1.2 Results",
+            "2024 Annual Report",
+            "March 21, 2023",
+            "0 800 119 039",
+            "Total 1250.00",
+            "□",
+        ] {
+            assert!(!is_line_of_amounts(heading), "{heading}");
+        }
     }
 
     #[test]
