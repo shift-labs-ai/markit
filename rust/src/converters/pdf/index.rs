@@ -212,8 +212,6 @@ fn group_segments(segments: &[Segment], boxes: &[TextBox], extent: &GroupExtent)
             tb.bounds.left >= x_lo && tb.bounds.right <= x_hi && mid_y >= y_lo && mid_y <= y_hi
         })
     };
-    // The grid's two outermost walls on the edge's side, nearest first:
-    // the edge column's inner wall and the wall behind that one.
     let is_edge_wall = |seg: &Segment| {
         if !seg.is_vertical()
             || overlaps(seg, 0.0)
@@ -224,6 +222,8 @@ fn group_segments(segments: &[Segment], boxes: &[TextBox], extent: &GroupExtent)
         {
             return false;
         }
+        // The grid's walls level with the edge, nearest first: the edge
+        // column's inner wall, then the wall behind that one.
         let mut walls: Vec<&Segment> = inside
             .iter()
             .filter(|wall| {
@@ -270,8 +270,7 @@ fn is_sparse_ruled_split(layout: &ColumnLayout, segments: &[Segment]) -> bool {
     }
     let boundary = layout.boundaries[0];
     if !segments.iter().any(|segment| {
-        (segment.x1 - segment.x2).abs() <= 0.8
-            && ((segment.x1 + segment.x2) / 2.0 - boundary).abs() <= RULE_GUTTER_TOLERANCE
+        segment.is_vertical() && (segment.x1 - boundary).abs() <= RULE_GUTTER_TOLERANCE
     }) {
         return false;
     }

@@ -16,6 +16,11 @@
 //!      contain its own headings, sub-columns, and structure
 //!      (magazine layouts).
 //!
+//! Rules overrule whitespace where they show a table: a ruled grid
+//! stays whole, the gap between a row-ruled table's label and value
+//! columns is not a gutter, and a row-ruled table standing beside a
+//! block of text is lifted out as one group.
+//!
 //! This only detects the structure. The caller is responsible for
 //! processing each group's text boxes independently (table detection,
 //! rendering, etc.).
@@ -406,6 +411,11 @@ const MIN_RULES_PER_LINE: f64 = 0.25;
 /// untouched.
 const MIN_RULED_CELL_SHARE: f64 = 0.6;
 
+/// Share of the lines under a block of rules that must be rows of
+/// separated cells for the block to be a table. Captions and notes
+/// take a line or two; ruled-off prose takes most of them.
+const MIN_CELL_ROW_SHARE: f64 = 0.6;
+
 /// How close, in multiples of its own height, a cell must be to a rule
 /// to count as sitting against it. Allows the middle line of a
 /// three-line cell.
@@ -626,7 +636,7 @@ fn ruled_block_beside_text(boxes: &[TextBox], segments: &[Segment]) -> Option<Ru
         }
         row_right = tb.bounds.right;
     }
-    if (cell_rows as f64) < MIN_RULED_CELL_SHARE * lines as f64 {
+    if (cell_rows as f64) < MIN_CELL_ROW_SHARE * lines as f64 {
         return None;
     }
     (cell_rows >= TABULAR_MIN_ROWS).then_some(RuledBlock {

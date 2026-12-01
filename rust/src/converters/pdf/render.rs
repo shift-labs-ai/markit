@@ -1073,15 +1073,16 @@ mod tests {
             bx_font("2024 Annual Report", 520.0, 20.0),
             bx_font("3", 480.0, 20.0),
             bx_font("March 21, 2023", 440.0, 20.0),
-            bx_font("□", 420.0, 20.0),
-            bx_font("0 125 250 375 500", 410.0, 14.0),
+            // Clear of every worded heading, so nothing vouches for them.
+            bx_font("□", 150.0, 20.0),
+            bx_font("0 125 250 375 500", 100.0, 14.0),
         ];
         let result = render_page_content(&boxes, &[], &[], None);
         assert!(!result.contains("# 1250.00"), "{result}");
         assert!(!result.contains("# סכום"), "{result}");
         assert!(result.contains("# 2024 Annual Report"), "{result}");
-        assert!(!result.contains("# □"), "{result}");
-        assert!(!result.contains("# 0 125"), "{result}");
+        assert!(result.contains("\n\n□\n\n"), "{result}");
+        assert!(result.ends_with("\n\n0 125 250 375 500"), "{result}");
         // A bare number and a date keep the size rule's verdict.
         assert!(result.contains("# 3"), "{result}");
         assert!(result.contains("# March 21, 2023"), "{result}");

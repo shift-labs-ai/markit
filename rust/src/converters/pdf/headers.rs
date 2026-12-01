@@ -225,8 +225,8 @@ fn ruled_row_cells(page: &PageContent, repeated: &HashSet<&str>) -> HashSet<usiz
                     y - tb.bounds.top
                 }
             };
-            // Rules on it, nearest first. A rule drawn through
-            // the edge of the glyph box still belongs to the row.
+            // The rules on that side, nearest first. A rule drawn
+            // through the edge of the glyph box still belongs to the row.
             let mut side: Vec<(f64, f64, f64)> = rules
                 .iter()
                 .map(|&(y, x0, x1)| (outward(y), x0, x1))
