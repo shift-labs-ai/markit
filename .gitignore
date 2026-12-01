@@ -27,6 +27,7 @@ bun.lockb
 .env.*.local
 
 # Benchmark artifacts
+.benchmark/
 benchmark/corpus/
 benchmark/corpus-shitty-pdf-bench/
 benchmark/results/

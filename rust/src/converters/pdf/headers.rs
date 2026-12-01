@@ -9,7 +9,9 @@
 //!   2. Collect the text content at each zone across all pages
 //!   3. Text appearing on >20% of pages OR 8+ consecutive pages is a
 //!      running header/footer
-//!   4. Remove matching text boxes before further processing
+//!   4. Remove matching text boxes before further processing, sparing
+//!      text that repeats because it is a cell of a ruled table running
+//!      over several pages
 
 use std::collections::{HashMap, HashSet};
 
@@ -109,18 +111,148 @@ pub fn strip_headers_footers(pages: &mut [PageContent]) {
         return;
     }
 
+    // A repeated text is table content, not chrome, when nearly every
+    // time it turns up in the margin zone it is a cell of a ruled row.
+    // One page where a running header happens to sit over a ruled form
+    // does not make it a cell.
+    let page_cells: Vec<HashSet<usize>> = pages
+        .iter()
+        .map(|page| ruled_row_cells(page, &repeated_texts))
+        .collect();
+    let mut cell_pages: HashMap<String, usize> = HashMap::new();
+    for (page, cells) in pages.iter().zip(&page_cells) {
+        let texts: HashSet<String> = cells
+            .iter()
+            .map(|&i| normalize_whitespace(page.text_boxes[i].text.trim()))
+            .collect();
+        for text in texts {
+            *cell_pages.entry(text).or_insert(0) += 1;
+        }
+    }
+    let is_table_content = |text: &str| {
+        let as_cell = cell_pages.get(text).copied().unwrap_or(0);
+        let in_zone = global_count.get(text).copied().unwrap_or(0);
+        as_cell as f64 >= MIN_CELL_PAGE_SHARE * in_zone as f64
+    };
+
     // Step 5: Remove matching text boxes from each page
-    for page in pages.iter_mut() {
+    for (page, cells) in pages.iter_mut().zip(&page_cells) {
+        let page_height = page.page_height;
+        let mut index = 0;
         page.text_boxes.retain(|tb| {
+            let is_cell = cells.contains(&index);
+            index += 1;
             let mid_y = (tb.bounds.top + tb.bounds.bottom) / 2.0;
-            if !in_margin_zone(mid_y, page.page_height) {
+            if !in_margin_zone(mid_y, page_height) {
                 return true;
             }
 
             let normalized = normalize_whitespace(tb.text.trim());
             !repeated_texts.contains(normalized.as_str())
+                || (is_cell && is_table_content(&normalized))
         });
     }
+}
+
+/// Share of the pages carrying a repeated text in the margin zone on
+/// which it must be a ruled-row cell to count as table content.
+const MIN_CELL_PAGE_SHARE: f64 = 0.8;
+
+/// How far from a cell its own row rule may lie, in cell heights.
+const ROW_RULE_REACH: f64 = 1.5;
+
+/// Tallest row, in cell heights, between a cell's rule and the next.
+const MAX_ROW_PITCH: f64 = 4.0;
+
+/// Indices of this page's boxes that repeat in the margin zone across
+/// pages yet are, here, cells of a ruled table row rather than running
+/// chrome. A long table that continues over several pages puts the same
+/// label ("Charges", "Total") in the top or bottom row again and again.
+///
+/// Never a box that itself reads as chrome (a date, a page label).
+/// Otherwise both pieces of evidence are required:
+///   - the box shares its line with a box that is neither repeated nor
+///     chrome (the row's value); a running header's companions are the
+///     page number, a date, or another repeated box;
+///   - two row rules lie on one side of the box, both spanning it, the
+///     first hard against it and a line of text between the two: the
+///     box's row and the next one are both ruled.
+fn ruled_row_cells(page: &PageContent, repeated: &HashSet<&str>) -> HashSet<usize> {
+    let mut cells = HashSet::new();
+    if page.segments.len() < 2 {
+        return cells;
+    }
+    let boxes = &page.text_boxes;
+    let mid = |tb: &TextBox| (tb.bounds.top + tb.bounds.bottom) / 2.0;
+    let height = |tb: &TextBox| (tb.bounds.top - tb.bounds.bottom).abs().max(0.5);
+    let is_repeated =
+        |tb: &TextBox| repeated.contains(normalize_whitespace(tb.text.trim()).as_str());
+
+    for (i, tb) in boxes.iter().enumerate() {
+        if !in_margin_zone(mid(tb), page.page_height)
+            || !is_repeated(tb)
+            || matches_chrome_pattern(tb.text.trim())
+        {
+            continue;
+        }
+        let h = height(tb);
+        let has_value = boxes.iter().enumerate().any(|(j, other)| {
+            let text = other.text.trim();
+            j != i
+                && (mid(other) - mid(tb)).abs() <= 0.5 * h.min(height(other))
+                && !text.is_empty()
+                && !is_repeated(other)
+                && !matches_chrome_pattern(text)
+        });
+        if !has_value {
+            continue;
+        }
+
+        // Horizontal rules spanning the box, as (y, x_min, x_max).
+        let rules: Vec<(f64, f64, f64)> = page
+            .segments
+            .iter()
+            .filter(|s| s.is_horizontal())
+            .map(|s| (s.y1, s.x1.min(s.x2), s.x1.max(s.x2)))
+            .filter(|&(_, x0, x1)| x0 <= tb.bounds.left + 1.0 && x1 >= tb.bounds.right - 1.0)
+            .collect();
+        let ruled_on = |below: bool| -> bool {
+            // Distance outward from the box's edge on that side.
+            let outward = |y: f64| {
+                if below {
+                    tb.bounds.bottom - y
+                } else {
+                    y - tb.bounds.top
+                }
+            };
+            // The rules on that side, nearest first. A rule drawn
+            // through the edge of the glyph box still belongs to the row.
+            let mut side: Vec<(f64, f64, f64)> = rules
+                .iter()
+                .map(|&(y, x0, x1)| (outward(y), x0, x1))
+                .filter(|&(d, _, _)| d >= -0.5 * h)
+                .collect();
+            side.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let Some(&(own, _, _)) = side.first().filter(|r| r.0 <= ROW_RULE_REACH * h) else {
+                return false;
+            };
+            let Some(&(next, x0, x1)) = side
+                .iter()
+                .find(|r| r.0 > own + 0.5 * h && r.0 - own <= MAX_ROW_PITCH * h)
+            else {
+                return false;
+            };
+            // The neighbouring row: a line of text between the two rules.
+            boxes.iter().any(|other| {
+                let d = outward(mid(other));
+                d > own && d < next && other.bounds.right >= x0 && other.bounds.left <= x1
+            })
+        };
+        if ruled_on(true) || ruled_on(false) {
+            cells.insert(i);
+        }
+    }
+    cells
 }
 
 /// Fewest pages a band line must appear on before repetition counts as
@@ -851,7 +983,7 @@ fn normalize_whitespace(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::{Bounds, TextBox};
+    use super::super::types::{Bounds, Segment, TextBox};
     use super::*;
 
     fn make_text_box(text: &str, top: f64, bottom: f64, page_number: u32) -> TextBox {
@@ -1612,6 +1744,112 @@ mod tests {
             texts(&pages[0]),
             ["Body prose line one.", "Body prose line two."]
         );
+    }
+
+    /// Ten pages opening with a label beside a per-page value, in the
+    /// top margin zone. With `ruled`, that row and the next are ruled.
+    fn pages_opening_with(label: &str, ruled: impl Fn(u32) -> bool) -> Vec<PageContent> {
+        fn at(id: String, text: &str, left: f64, top: f64, page_number: u32) -> TextBox {
+            TextBox {
+                id,
+                text: text.to_string(),
+                page_number,
+                font_size: 10.0,
+                is_bold: false,
+                bounds: Bounds {
+                    left,
+                    right: left + 80.0,
+                    top,
+                    bottom: top - 10.0,
+                },
+            }
+        }
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+            "juliet",
+        ];
+        (1..=10u32)
+            .map(|i| {
+                let word = words[i as usize - 1];
+                let mut page = make_page(
+                    i,
+                    vec![
+                        at(format!("p{i}-label"), label, 50.0, 760.0, i),
+                        at(format!("p{i}-value"), word, 400.0, 760.0, i),
+                        at(
+                            format!("p{i}-next"),
+                            &format!("row of {word}"),
+                            50.0,
+                            744.0,
+                            i,
+                        ),
+                        at(
+                            format!("p{i}-body"),
+                            &format!("body of {word}"),
+                            50.0,
+                            500.0,
+                            i,
+                        ),
+                    ],
+                );
+                if ruled(i) {
+                    for y in [747.0, 731.0] {
+                        page.segments.push(Segment {
+                            id: String::new(),
+                            x1: 40.0,
+                            y1: y,
+                            x2: 560.0,
+                            y2: y,
+                        });
+                    }
+                }
+                page
+            })
+            .collect()
+    }
+
+    fn pages_keeping(pages: &[PageContent], text: &str) -> usize {
+        pages.iter().filter(|p| texts(p).contains(&text)).count()
+    }
+
+    #[test]
+    fn a_repeated_cell_of_a_ruled_table_is_content() {
+        let mut pages = pages_opening_with("Charges", |_| true);
+        strip_headers_footers(&mut pages);
+        assert_eq!(pages_keeping(&pages, "Charges"), 10);
+        // Unruled, the same label is a running header.
+        let mut pages = pages_opening_with("Charges", |_| false);
+        strip_headers_footers(&mut pages);
+        assert_eq!(pages_keeping(&pages, "Charges"), 0);
+    }
+
+    #[test]
+    fn rules_on_a_few_pages_do_not_make_a_running_header_a_cell() {
+        let mut pages = pages_opening_with("Acme Handbook", |i| i <= 7);
+        strip_headers_footers(&mut pages);
+        assert_eq!(pages_keeping(&pages, "Acme Handbook"), 0);
+        // At the share it is table content, kept where it is a cell.
+        let mut pages = pages_opening_with("Acme Handbook", |i| i <= 8);
+        strip_headers_footers(&mut pages);
+        assert_eq!(pages_keeping(&pages, "Acme Handbook"), 8);
+    }
+
+    #[test]
+    fn a_ruled_line_with_no_value_beside_it_is_a_running_header() {
+        // A header alone on its line above a ruled table on every page.
+        let mut pages = pages_opening_with("Acme Handbook", |_| true);
+        for page in &mut pages {
+            page.text_boxes.retain(|tb| !tb.id.ends_with("-value"));
+        }
+        strip_headers_footers(&mut pages);
+        assert_eq!(pages_keeping(&pages, "Acme Handbook"), 0);
+    }
+
+    #[test]
+    fn a_repeated_date_is_chrome_even_inside_ruled_rows() {
+        let mut pages = pages_opening_with("March 8, 2003", |_| true);
+        strip_headers_footers(&mut pages);
+        assert_eq!(pages_keeping(&pages, "March 8, 2003"), 0);
     }
 
     #[test]

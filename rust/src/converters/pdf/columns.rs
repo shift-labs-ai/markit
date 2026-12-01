@@ -16,6 +16,11 @@
 //!      contain its own headings, sub-columns, and structure
 //!      (magazine layouts).
 //!
+//! Rules overrule whitespace where they show a table: a ruled grid
+//! stays whole, the gap between a row-ruled table's label and value
+//! columns is not a gutter, and a row-ruled table standing beside a
+//! block of text is lifted out as one group.
+//!
 //! This only detects the structure. The caller is responsible for
 //! processing each group's text boxes independently (table detection,
 //! rendering, etc.).
@@ -85,6 +90,61 @@ pub struct ColumnLayout {
     pub boundaries: Vec<f64>,
 }
 
+/// Y tolerance for two boxes to share a visual line.
+const LINE_Y_TOLERANCE: f64 = 3.0;
+
+/// Fewest vertical and fewest horizontal rules that make a ruled grid.
+/// A region with that many vertical rules is `region_has_ruled_grid`'s
+/// to judge; one with fewer is `gutter_is_inside_ruled_rows`'s.
+const MIN_GRID_RULES_PER_AXIS: usize = 2;
+
+/// Bounds of a region's text: (x_min, y_min, x_max, y_max).
+type Extent = (f64, f64, f64, f64);
+
+fn mid_y(tb: &TextBox) -> f64 {
+    (tb.bounds.top + tb.bounds.bottom) / 2.0
+}
+
+fn text_extent(boxes: &[TextBox]) -> Extent {
+    boxes.iter().fold(
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |(x0, y0, x1, y1), tb| {
+            (
+                x0.min(tb.bounds.left),
+                y0.min(tb.bounds.bottom),
+                x1.max(tb.bounds.right),
+                y1.max(tb.bounds.top),
+            )
+        },
+    )
+}
+
+/// Segments touching the region's text extent.
+fn segments_in(segments: &[Segment], (x0, y0, x1, y1): Extent) -> impl Iterator<Item = &Segment> {
+    segments.iter().filter(move |s| {
+        s.x1.max(s.x2) >= x0 && s.x1.min(s.x2) <= x1 && s.y1.max(s.y2) >= y0 && s.y1.min(s.y2) <= y1
+    })
+}
+
+/// Distinct visual lines among y-midpoints.
+fn count_lines(mut mids: Vec<f64>) -> usize {
+    mids.sort_by(|a, b| b.total_cmp(a));
+    let mut lines = 0usize;
+    let mut last_mid = f64::INFINITY;
+    for mid in mids {
+        if (last_mid - mid).abs() > LINE_Y_TOLERANCE {
+            lines += 1;
+            last_mid = mid;
+        }
+    }
+    lines
+}
+
 fn single(text_boxes: &[TextBox]) -> ColumnLayout {
     ColumnLayout {
         column_count: 1,
@@ -105,14 +165,7 @@ fn gutters_have_prose_support(
     if gutters.is_empty() {
         return false;
     }
-    let x_min = text_boxes
-        .iter()
-        .map(|tb| tb.bounds.left)
-        .fold(f64::INFINITY, f64::min);
-    let x_max = text_boxes
-        .iter()
-        .map(|tb| tb.bounds.right)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let (x_min, _, x_max, _) = text_extent(text_boxes);
     let mut points = Vec::with_capacity(gutters.len() + 2);
     points.push(x_min - 1.0);
     points.extend_from_slice(gutters);
@@ -134,14 +187,7 @@ fn gutters_have_prose_support(
 /// Gutter centers found via the crossing histogram; multi-gutter
 /// results must pass the prose-interval proof.
 fn find_gutters(text_boxes: &[TextBox], relaxed_prose_gutter: bool) -> Vec<f64> {
-    let x_min = text_boxes
-        .iter()
-        .map(|tb| tb.bounds.left)
-        .fold(f64::INFINITY, f64::min);
-    let x_max = text_boxes
-        .iter()
-        .map(|tb| tb.bounds.right)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let (x_min, _, x_max, _) = text_extent(text_boxes);
     let width = x_max - x_min;
     if width <= 0.0 {
         return vec![];
@@ -153,21 +199,8 @@ fn find_gutters(text_boxes: &[TextBox], relaxed_prose_gutter: bool) -> Vec<f64> 
         return vec![];
     }
 
-    // Count distinct text lines (y-mid clusters) for the crossing
-    // allowance.
-    let mut mids: Vec<f64> = text_boxes
-        .iter()
-        .map(|tb| (tb.bounds.top + tb.bounds.bottom) / 2.0)
-        .collect();
-    mids.sort_by(|a, b| b.total_cmp(a));
-    let mut lines = 0usize;
-    let mut last_mid = f64::INFINITY;
-    for mid in mids {
-        if (last_mid - mid).abs() > 3.0 {
-            lines += 1;
-            last_mid = mid;
-        }
-    }
+    // The crossing allowance is a share of the region's lines.
+    let lines = count_lines(text_boxes.iter().map(mid_y).collect());
     let max_crossing = 1.max((lines as f64 * MAX_CROSSING_FRACTION) as usize);
 
     let mut sizes: Vec<f64> = text_boxes.iter().map(|tb| tb.font_size).collect();
@@ -318,40 +351,17 @@ fn find_gutters(text_boxes: &[TextBox], relaxed_prose_gutter: bool) -> Vec<f64> 
 /// whole — but a figure's box elsewhere on the page must not freeze
 /// column detection, so coverage of the text matters, not presence.
 fn region_has_ruled_grid(boxes: &[TextBox], segments: &[Segment]) -> bool {
-    if segments.len() < 4 || boxes.is_empty() {
+    if segments.len() < 2 * MIN_GRID_RULES_PER_AXIS || boxes.is_empty() {
         return false;
     }
-    let x_min = boxes
-        .iter()
-        .map(|tb| tb.bounds.left)
-        .fold(f64::INFINITY, f64::min);
-    let x_max = boxes
-        .iter()
-        .map(|tb| tb.bounds.right)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let y_min = boxes
-        .iter()
-        .map(|tb| tb.bounds.bottom)
-        .fold(f64::INFINITY, f64::min);
-    let y_max = boxes
-        .iter()
-        .map(|tb| tb.bounds.top)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let overlaps = |seg: &Segment| -> bool {
-        seg.x1.max(seg.x2) >= x_min
-            && seg.x1.min(seg.x2) <= x_max
-            && seg.y1.max(seg.y2) >= y_min
-            && seg.y1.min(seg.y2) <= y_max
-    };
-    let vertical: Vec<&Segment> = segments
-        .iter()
-        .filter(|s| (s.x1 - s.x2).abs() <= 1.0 && overlaps(s))
+    let extent = text_extent(boxes);
+    let vertical: Vec<&Segment> = segments_in(segments, extent)
+        .filter(|s| s.is_vertical())
         .collect();
-    let horizontal: Vec<&Segment> = segments
-        .iter()
-        .filter(|s| (s.y1 - s.y2).abs() <= 1.0 && overlaps(s))
+    let horizontal: Vec<&Segment> = segments_in(segments, extent)
+        .filter(|s| s.is_horizontal())
         .collect();
-    if vertical.len() < 2 || horizontal.len() < 2 {
+    if vertical.len() < MIN_GRID_RULES_PER_AXIS || horizontal.len() < MIN_GRID_RULES_PER_AXIS {
         return false;
     }
     // Grid bbox: union of the qualifying segments.
@@ -372,11 +382,268 @@ fn region_has_ruled_grid(boxes: &[TextBox], segments: &[Segment]) -> bool {
         .iter()
         .filter(|tb| {
             let cx = (tb.bounds.left + tb.bounds.right) / 2.0;
-            let cy = (tb.bounds.top + tb.bounds.bottom) / 2.0;
+            let cy = mid_y(tb);
             cx >= gx0 && cx <= gx1 && cy >= gy0 && cy <= gy1
         })
         .count();
     inside * 10 >= boxes.len() * 6
+}
+
+/// Fewest row rules crossing a gutter that mark it as a table's
+/// interior. A two-column page may carry one or two full-width rules
+/// with text on every side (under a split masthead, above footnotes); a
+/// ruled table has one between each pair of rows.
+const MIN_GUTTER_ROW_RULES: usize = 3;
+
+/// How far a rule must reach past the gutter on each side to count as
+/// crossing it rather than ending near it.
+const GUTTER_RULE_REACH_PTS: f64 = 20.0;
+
+/// Row rules per line of text that mark a ruled table. A table has a
+/// rule for every row, or every few lines when cells wrap; a two-column
+/// paper with full-width booktabs tables has a handful of rules against
+/// dozens of lines.
+const MIN_RULES_PER_LINE: f64 = 0.25;
+
+/// Share of the cells beside the gutter that must sit against a row
+/// rule. In a ruled table every row does; a chart's gridlines or the
+/// rules under a headline touch a few labels and leave the page's prose
+/// untouched.
+const MIN_RULED_CELL_SHARE: f64 = 0.6;
+
+/// Share of the lines under a block of rules that must be rows of
+/// separated cells for the block to be a table. Captions and notes
+/// take a line or two; ruled-off prose takes most of them.
+const MIN_CELL_ROW_SHARE: f64 = 0.6;
+
+/// How close, in multiples of its own height, a cell must be to a rule
+/// to count as sitting against it. Allows the middle line of a
+/// three-line cell.
+const RULED_CELL_REACH: f64 = 2.5;
+
+/// Is the gutter at `x` the whitespace inside a table ruled by rows
+/// alone (labels left, amounts right) rather than a page gutter?
+///
+/// Complements `region_has_ruled_grid`, which needs vertical rules and
+/// so cannot see such a table. Regions that do carry vertical rules are
+/// left to it: boxed forms and charts are its business.
+///
+/// The evidence is ROW rules: horizontal rules that cross the gutter
+/// with a cell on each side of it both above and below. There must be
+/// at least three, about one per line of text, and most cells must sit
+/// against one. Rules that merely cross the gutter prove nothing: a
+/// headline over two columns of prose is often underlined by several
+/// page-wide rules, a chart brings gridlines, and a paper's full-width
+/// table brings a few rules to a region that is mostly prose.
+fn gutter_is_inside_ruled_rows(boxes: &[TextBox], segments: &[Segment], x: f64) -> bool {
+    if segments.len() < MIN_GUTTER_ROW_RULES || boxes.is_empty() {
+        return false;
+    }
+    let vertical_rules = segments_in(segments, text_extent(boxes))
+        .filter(|s| s.is_vertical())
+        .count();
+    if vertical_rules >= MIN_GRID_RULES_PER_AXIS {
+        return false;
+    }
+
+    // Cells on each side; a box lying across the gutter is on neither.
+    let is_left = |tb: &TextBox| tb.bounds.right - 2.0 <= x;
+    let is_right = |tb: &TextBox| tb.bounds.left + 2.0 >= x;
+    let cells: Vec<&TextBox> = boxes
+        .iter()
+        .filter(|tb| is_left(tb) || is_right(tb))
+        .collect();
+    let left: Vec<f64> = boxes.iter().filter(|tb| is_left(tb)).map(mid_y).collect();
+    let right: Vec<f64> = boxes.iter().filter(|tb| is_right(tb)).map(mid_y).collect();
+    let separates_rows = |y: f64| {
+        [&left, &right]
+            .iter()
+            .all(|ys| ys.iter().any(|&m| m > y) && ys.iter().any(|&m| m < y))
+    };
+
+    let mut rule_ys: Vec<f64> = segments
+        .iter()
+        .filter(|s| {
+            s.is_horizontal()
+                && s.x1.min(s.x2) <= x - GUTTER_RULE_REACH_PTS
+                && s.x1.max(s.x2) >= x + GUTTER_RULE_REACH_PTS
+        })
+        .map(|s| s.y1)
+        .filter(|&y| separates_rows(y))
+        .collect();
+    // A stroked rule and a cell border at the same height are one rule.
+    rule_ys.sort_by(f64::total_cmp);
+    rule_ys.dedup_by(|a, b| (*a - *b).abs() <= 1.0);
+    if rule_ys.len() < MIN_GUTTER_ROW_RULES {
+        return false;
+    }
+    let lines = count_lines(cells.iter().map(|tb| mid_y(tb)).collect());
+    if (rule_ys.len() as f64) < MIN_RULES_PER_LINE * lines as f64 {
+        return false;
+    }
+
+    let ruled = cells
+        .iter()
+        .filter(|tb| {
+            let reach = RULED_CELL_REACH * (tb.bounds.top - tb.bounds.bottom).abs().max(0.5);
+            rule_ys
+                .iter()
+                .any(|&y| y >= tb.bounds.bottom - reach && y <= tb.bounds.top + reach)
+        })
+        .count();
+    ruled as f64 >= MIN_RULED_CELL_SHARE * cells.len() as f64
+}
+
+/// A table ruled by rows that stands beside other text: an invoice's
+/// summary box next to the billing address.
+struct RuledBlock {
+    /// The x-extent of the table's rules: (left, right).
+    extent: (f64, f64),
+    /// Where the page divides between the table and the text beside it.
+    gutter: f64,
+    /// The band of the region the two share: (bottom, top).
+    band: (f64, f64),
+}
+
+impl RuledBlock {
+    /// Does the box lie under rules of this x-extent?
+    fn spans((left, right): (f64, f64), tb: &TextBox) -> bool {
+        tb.bounds.left >= left - 2.0 && tb.bounds.right <= right + 2.0
+    }
+}
+
+/// Find a row-ruled table with text beside it that no gutter search
+/// can separate: the table's own label and value columns make a second
+/// candidate gutter, and its narrow cells fail the prose proof that
+/// arbitrates between candidates.
+///
+/// The rules give the table away. At least three share one x-extent
+/// that stops short of the text beside them, and between them sit rows
+/// of separated cells. The text beside must be all on one side and
+/// clear of the rules, or the region is something else: a form whose
+/// underlines belong to the labels beside them has one cell per rule,
+/// not a row of them.
+fn ruled_block_beside_text(boxes: &[TextBox], segments: &[Segment]) -> Option<RuledBlock> {
+    // Rules as (y, x_min, x_max), abutting pieces at one height joined.
+    let mut pieces: Vec<(f64, f64, f64)> = segments_in(segments, text_extent(boxes))
+        .filter(|s| s.is_horizontal())
+        .map(|s| (s.y1, s.x1.min(s.x2), s.x1.max(s.x2)))
+        .collect();
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut rules: Vec<(f64, f64, f64)> = Vec::new();
+    for (y, x0, x1) in pieces {
+        match rules.last_mut() {
+            Some(last) if (last.0 - y).abs() <= 1.0 && x0 <= last.2 + 2.0 => {
+                last.2 = last.2.max(x1);
+            }
+            _ => rules.push((y, x0, x1)),
+        }
+    }
+    // The largest set of rules sharing one extent.
+    let same_extent = |a: &(f64, f64, f64), b: &(f64, f64, f64)| {
+        (a.1 - b.1).abs() <= 3.0 && (a.2 - b.2).abs() <= 3.0
+    };
+    let model = rules
+        .iter()
+        .max_by_key(|rule| rules.iter().filter(|r| same_extent(rule, r)).count())?;
+    let block: Vec<(f64, f64, f64)> = rules
+        .iter()
+        .filter(|r| same_extent(model, r))
+        .copied()
+        .collect();
+    if block.len() < MIN_GUTTER_ROW_RULES {
+        return None;
+    }
+    let (left, right) = (block[0].1, block[0].2);
+    let pitch = block
+        .windows(2)
+        .map(|pair| pair[1].0 - pair[0].0)
+        .fold(f64::INFINITY, f64::min);
+    // A row may stand beyond each outer rule: the table's heading above
+    // the first, its last row below a final rule that is not drawn or
+    // lies under the region's text.
+    let bottom = block[0].0 - 1.5 * pitch;
+    let top = block[block.len() - 1].0 + 1.5 * pitch;
+
+    // Rows alone rule this table. Vertical rules among them make it a
+    // grid, a boxed form or a chart, which other checks own.
+    if segments_in(segments, (left, bottom, right, top)).any(|s| s.is_vertical()) {
+        return None;
+    }
+
+    let in_band: Vec<&TextBox> = boxes
+        .iter()
+        .filter(|tb| mid_y(tb) >= bottom && mid_y(tb) <= top)
+        .collect();
+    let (mut inside, mut left_of, mut right_of) = (Vec::new(), Vec::new(), Vec::new());
+    for tb in in_band {
+        if RuledBlock::spans((left, right), tb) {
+            inside.push(tb);
+        } else if tb.bounds.right <= left {
+            left_of.push(tb);
+        } else if tb.bounds.left >= right {
+            right_of.push(tb);
+        } else {
+            return None;
+        }
+    }
+    let (beside, gutter) = match (left_of.is_empty(), right_of.is_empty()) {
+        (false, true) => {
+            let edge = left_of
+                .iter()
+                .map(|tb| tb.bounds.right)
+                .fold(f64::NEG_INFINITY, f64::max);
+            (left_of, (edge + left) / 2.0)
+        }
+        (true, false) => {
+            let edge = right_of
+                .iter()
+                .map(|tb| tb.bounds.left)
+                .fold(f64::INFINITY, f64::min);
+            (right_of, (edge + right) / 2.0)
+        }
+        _ => return None,
+    };
+    // Text beside a table is words; a chart's gridlines have its axis
+    // scale beside them.
+    let worded = beside
+        .iter()
+        .filter(|tb| tb.text.chars().any(char::is_alphabetic))
+        .count();
+    if beside.len() < MIN_BOXES_PER_COLUMN || worded * 2 < beside.len() {
+        return None;
+    }
+
+    // Between the rules, most lines are rows of separated cells.
+    let lines = count_lines(inside.iter().map(|tb| mid_y(tb)).collect());
+    let mut cells: Vec<&TextBox> = inside;
+    cells.sort_by(|a, b| {
+        mid_y(b)
+            .total_cmp(&mid_y(a))
+            .then(a.bounds.left.total_cmp(&b.bounds.left))
+    });
+    let mut cell_rows = 0usize;
+    let mut row_mid = f64::INFINITY;
+    let mut row_right = f64::NEG_INFINITY;
+    let mut row_counted = false;
+    for tb in cells {
+        if (row_mid - mid_y(tb)).abs() > LINE_Y_TOLERANCE {
+            row_mid = mid_y(tb);
+            row_counted = false;
+        } else if !row_counted && tb.bounds.left - row_right >= TABULAR_CELL_GAP {
+            cell_rows += 1;
+            row_counted = true;
+        }
+        row_right = tb.bounds.right;
+    }
+    if (cell_rows as f64) < MIN_CELL_ROW_SHARE * lines as f64 {
+        return None;
+    }
+    (cell_rows >= TABULAR_MIN_ROWS).then_some(RuledBlock {
+        extent: (left, right),
+        gutter,
+        band: (bottom, top),
+    })
 }
 
 /// Median glyph-box height — the line-height reference for horizontal
@@ -399,7 +666,7 @@ fn median_height(boxes: &[TextBox]) -> f64 {
 /// must not be sliced.
 fn vertical_segment_spans_gap(segments: &[Segment], lower: f64, upper: f64) -> bool {
     segments.iter().any(|seg| {
-        (seg.x1 - seg.x2).abs() <= 1.0 && {
+        seg.is_vertical() && {
             let seg_min = seg.y1.min(seg.y2);
             let seg_max = seg.y1.max(seg.y2);
             seg_min < lower + 1.0 && seg_max > upper - 1.0
@@ -454,14 +721,7 @@ const TABULAR_MIN_FRAGMENTS: usize = 3;
 /// most one wide fragment per column. Such regions must stay whole for
 /// table detection instead of being split into false page columns.
 fn region_is_tabular(boxes: &[TextBox]) -> bool {
-    let x_min = boxes
-        .iter()
-        .map(|tb| tb.bounds.left)
-        .fold(f64::INFINITY, f64::min);
-    let x_max = boxes
-        .iter()
-        .map(|tb| tb.bounds.right)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let (x_min, _, x_max, _) = text_extent(boxes);
     let width = x_max - x_min;
     if width <= 0.0 {
         return false;
@@ -470,16 +730,12 @@ fn region_is_tabular(boxes: &[TextBox]) -> bool {
 
     // Group into visual rows by Y midpoint.
     let mut sorted: Vec<&TextBox> = boxes.iter().collect();
-    sorted.sort_by(|a, b| {
-        let ya = (a.bounds.top + a.bounds.bottom) / 2.0;
-        let yb = (b.bounds.top + b.bounds.bottom) / 2.0;
-        yb.total_cmp(&ya)
-    });
+    sorted.sort_by(|a, b| mid_y(b).total_cmp(&mid_y(a)));
     let mut rows: Vec<Vec<&TextBox>> = Vec::new();
     let mut row_mid = f64::NEG_INFINITY;
     for tb in sorted {
-        let mid = (tb.bounds.top + tb.bounds.bottom) / 2.0;
-        if rows.is_empty() || (row_mid - mid).abs() > 3.0 {
+        let mid = mid_y(tb);
+        if rows.is_empty() || (row_mid - mid).abs() > LINE_Y_TOLERANCE {
             rows.push(vec![tb]);
             row_mid = mid;
         } else {
@@ -556,8 +812,33 @@ fn layout_region(
             gutters = relaxed;
         }
     }
+    // Whitespace between a row-ruled table's label and amount columns
+    // is not a page gutter.
+    gutters.retain(|&g| !gutter_is_inside_ruled_rows(&boxes, segments, g));
     if gutters.is_empty() {
-        out.push((boxes, is_band));
+        let Some(block) = ruled_block_beside_text(&boxes, segments) else {
+            out.push((boxes, is_band));
+            return;
+        };
+        // The table is read as one unit after the text beside it and
+        // whatever stands above the two; what lies below follows.
+        let (mut before, mut table, mut after) = (Vec::new(), Vec::new(), Vec::new());
+        for tb in boxes {
+            let mid = mid_y(&tb);
+            if mid < block.band.0 {
+                after.push(tb);
+            } else if mid <= block.band.1 && RuledBlock::spans(block.extent, &tb) {
+                table.push(tb);
+            } else {
+                before.push(tb);
+            }
+        }
+        gutters_out.push(block.gutter);
+        layout_region(before, segments, depth + 1, is_band, out, gutters_out);
+        out.push((table, false));
+        if !after.is_empty() {
+            layout_region(after, segments, depth + 1, true, out, gutters_out);
+        }
         return;
     }
 
@@ -790,8 +1071,8 @@ mod tests {
 
     #[test]
     fn keeps_full_width_title_as_band_above_two_columns() {
-        // Title spans both columns; body is two columns below it. The old
-        // left-edge heuristic collapsed this page to one row-wise column.
+        // Title spans both columns; body is two columns below it. A
+        // left-edge heuristic collapses this page to one row-wise column.
         let title = tb("A Full Width Paper Title", 100.0, 760.0, 350.0);
         let authors = tb("A. Author and B. Author", 150.0, 740.0, 250.0);
         let left: Vec<TextBox> = (0..8)
@@ -820,7 +1101,7 @@ mod tests {
     #[test]
     fn nested_headings_stay_inside_their_own_column() {
         // Magazine layout: two columns, each with its own heading above
-        // its own body. The flat model interleaved the headings into one
+        // its own body. A flat model interleaves the headings into one
         // line; the recursive cut keeps each heading with its column.
         let left_heading = tb("QUIENES SOMOS", 72.0, 700.0, 180.0);
         let left_body: Vec<TextBox> = (0..6)
@@ -882,6 +1163,147 @@ mod tests {
             .collect();
         let result = detect_columns(&boxes, &[]);
         assert_eq!(result.column_count, 1, "{:?}", result.boundaries);
+    }
+
+    fn rule(x1: f64, y1: f64, x2: f64, y2: f64) -> Segment {
+        Segment {
+            id: String::new(),
+            x1,
+            y1,
+            x2,
+            y2,
+        }
+    }
+
+    /// Eight label/amount rows with a rule under each, gutter at x=300.
+    fn ruled_rows() -> (Vec<TextBox>, Vec<Segment>) {
+        let mut boxes = Vec::new();
+        let mut rules = Vec::new();
+        for i in 0..8 {
+            let y = 700.0 - i as f64 * 16.0;
+            boxes.push(tb(&format!("Label {i}"), 40.0, y, 120.0));
+            boxes.push(tb(&format!("{i}0.00"), 500.0, y, 50.0));
+            rules.push(rule(36.0, y - 4.0, 560.0, y - 4.0));
+        }
+        (boxes, rules)
+    }
+
+    #[test]
+    fn row_ruled_label_amount_table_stays_whole() {
+        let (boxes, rules) = ruled_rows();
+        assert!(gutter_is_inside_ruled_rows(&boxes, &rules, 300.0));
+        assert_eq!(detect_columns(&boxes, &rules).column_count, 1);
+        // The same cells with no rules are two columns.
+        assert_eq!(detect_columns(&boxes, &[]).column_count, 2);
+    }
+
+    #[test]
+    fn vertical_rules_leave_the_region_to_the_grid_check() {
+        let (boxes, mut rules) = ruled_rows();
+        rules.push(rule(200.0, 580.0, 200.0, 710.0));
+        assert!(gutter_is_inside_ruled_rows(&boxes, &rules, 300.0));
+        rules.push(rule(450.0, 580.0, 450.0, 710.0));
+        assert!(!gutter_is_inside_ruled_rows(&boxes, &rules, 300.0));
+    }
+
+    #[test]
+    fn rules_that_separate_no_rows_leave_the_gutter_alone() {
+        // Four tight lines per side under a triple-ruled headline: the
+        // rules are as many as a table's and most cells sit against
+        // them, but none has a cell above it.
+        let boxes: Vec<TextBox> = (0..4)
+            .flat_map(|i| {
+                let y = 700.0 - i as f64 * 11.0;
+                [
+                    tb(&format!("L{i}"), 40.0, y, 200.0),
+                    tb(&format!("R{i}"), 320.0, y, 200.0),
+                ]
+            })
+            .collect();
+        let rules: Vec<Segment> = [711.0, 712.5, 714.0]
+            .into_iter()
+            .map(|y| rule(36.0, y, 560.0, y))
+            .collect();
+        assert!(!gutter_is_inside_ruled_rows(&boxes, &rules, 300.0));
+        // The same rules between the lines are row rules.
+        let between: Vec<Segment> = [699.5, 688.5, 677.5]
+            .into_iter()
+            .map(|y| rule(36.0, y, 560.0, y))
+            .collect();
+        assert!(gutter_is_inside_ruled_rows(&boxes, &between, 300.0));
+    }
+
+    /// An address block on the left, and on the right a summary table
+    /// ruled by rows between x=245 and x=559 under its own heading.
+    fn address_beside_summary() -> (Vec<TextBox>, Vec<Segment>) {
+        let mut boxes = vec![tb("Summary", 250.0, 660.0, 100.0)];
+        for (i, y) in [640.0, 621.0, 602.0, 583.0].into_iter().enumerate() {
+            boxes.push(tb(&format!("Label {i}:"), 250.0, y, 80.0));
+            boxes.push(tb(&format!("Value {i}"), 500.0, y, 55.0));
+        }
+        for (i, y) in [655.0, 637.0, 612.0, 598.0, 580.0].into_iter().enumerate() {
+            boxes.push(tb(&format!("Address line {i}"), 36.0, y, 120.0));
+        }
+        let rules = [654.0, 616.0, 597.0, 578.0]
+            .into_iter()
+            .map(|y| rule(245.0, y, 559.0, y))
+            .collect();
+        (boxes, rules)
+    }
+
+    #[test]
+    fn a_row_ruled_table_beside_text_is_read_as_one_unit_after_it() {
+        let (boxes, rules) = address_beside_summary();
+        let layout = detect_columns(&boxes, &rules);
+        assert_eq!(layout.column_count, 2, "{:?}", layout.boundaries);
+        assert!(layout.columns[0]
+            .iter()
+            .all(|b| b.text.starts_with("Address")));
+        assert_eq!(layout.columns[0].len(), 5);
+        assert_eq!(layout.columns[1].len(), 9);
+        // Without the rules nothing vouches for the table.
+        assert_eq!(detect_columns(&boxes, &[]).column_count, 1);
+    }
+
+    #[test]
+    fn rules_beside_text_are_not_always_a_table() {
+        // Underlines with one entry each: a form, not rows of cells.
+        let (mut boxes, rules) = address_beside_summary();
+        boxes.retain(|b| !b.text.starts_with("Value"));
+        assert!(ruled_block_beside_text(&boxes, &rules).is_none());
+
+        // Rows of cells among mostly plain lines: ruled-off prose.
+        let (mut boxes, rules) = address_beside_summary();
+        for i in 0..6 {
+            boxes.push(tb(
+                &format!("Note {i}"),
+                250.0,
+                651.0 - 9.5 * i as f64,
+                200.0,
+            ));
+        }
+        assert!(ruled_block_beside_text(&boxes, &rules).is_none());
+
+        // Vertical rules among the rows: a grid or a chart.
+        let (boxes, mut rules) = address_beside_summary();
+        rules.push(rule(400.0, 578.0, 400.0, 654.0));
+        assert!(ruled_block_beside_text(&boxes, &rules).is_none());
+
+        // An axis scale beside gridlines.
+        let (mut boxes, rules) = address_beside_summary();
+        for (i, b) in boxes
+            .iter_mut()
+            .filter(|b| b.text.starts_with("Address"))
+            .enumerate()
+        {
+            b.text = format!("{}", i * 10);
+        }
+        assert!(ruled_block_beside_text(&boxes, &rules).is_none());
+
+        // Text on both sides, or text running under the rules.
+        let (mut boxes, rules) = address_beside_summary();
+        boxes[10] = tb("Address line 0", 36.0, 655.0, 260.0);
+        assert!(ruled_block_beside_text(&boxes, &rules).is_none());
     }
 
     #[test]

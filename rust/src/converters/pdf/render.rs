@@ -384,6 +384,99 @@ fn heading_prefix(font_size: f64, body_font_size: f64, is_bold: bool) -> &'stati
     ""
 }
 
+/// A line of decimal amounts rather than words: every token is a number
+/// and one is an amount (`1250.00`), or at least two amounts make up
+/// half the line or more (`Net 1250.00 310.25`). Forms set totals larger
+/// than body text; they are values, not headings.
+///
+/// Deliberately narrow: a lone numeral (`3`), a year, a date or a
+/// numbered title may be a real heading and is left to the size rule.
+fn is_line_of_amounts(text: &str) -> bool {
+    let is_number = |t: &str| {
+        t.chars().any(|c| c.is_ascii_digit())
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || ".,-+%()$€£₪".contains(c))
+    };
+    // Two fraction digits: money and percentages, not `1.2` or `v2.1`.
+    let is_amount = |t: &str| {
+        let digits = t.trim_end_matches(|c: char| !c.is_ascii_digit()).as_bytes();
+        let n = digits.len();
+        is_number(t)
+            && n >= 3
+            && matches!(digits[n - 3], b'.' | b',')
+            && digits[n - 2].is_ascii_digit()
+    };
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let amounts = tokens.iter().filter(|t| is_amount(t)).count();
+    if amounts == 0 {
+        return false;
+    }
+    tokens.iter().all(|t| is_number(t)) || (amounts >= 2 && amounts * 2 >= tokens.len())
+}
+
+/// A line with no words in it: no letter at all (`576772206016`,
+/// `0 125 250 375`, `□`), and not a bare section or page number (`3`,
+/// `1.2`, `2023`, `§ 570.6`), which a document may well set as a
+/// heading.
+fn has_no_words(text: &str) -> bool {
+    if text.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    let mut tokens = text
+        .trim_start_matches(|c: char| c == '§' || c.is_whitespace())
+        .split_whitespace();
+    let is_section_number = |t: &str| {
+        t.starts_with(|c: char| c.is_ascii_digit())
+            && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && t.chars().filter(char::is_ascii_digit).count() <= 4
+    };
+    !matches!((tokens.next(), tokens.next()), (Some(only), None) if is_section_number(only))
+}
+
+/// The heading prefix of every free-text line.
+///
+/// Size and weight propose a level; the text can veto it. A line of
+/// amounts is a value however large it is set. A line with no words is
+/// a heading only as part of one: the second line of a wrapped title
+/// (`Registrations by County` / `1999 - 2003`) is set like the first
+/// and sits against it, while an account number, an axis scale or a
+/// checkbox glyph stands alone.
+fn heading_prefixes(lines: &[TextLine], body_fs: f64) -> Vec<&'static str> {
+    let proposed: Vec<&'static str> = lines
+        .iter()
+        .map(|line| {
+            if is_line_of_amounts(&line.text) {
+                ""
+            } else {
+                heading_prefix(line.font_size, body_fs, line.is_bold)
+            }
+        })
+        .collect();
+    let max_gap = heading_merge_gap(body_fs);
+    let continues_heading = |i: usize, j: usize| {
+        proposed[j] == proposed[i]
+            && !has_no_words(&lines[j].text)
+            && (lines[i].top_y - lines[j].top_y).abs() <= max_gap
+    };
+    (0..lines.len())
+        .map(|i| {
+            let wordless = !proposed[i].is_empty() && has_no_words(&lines[i].text);
+            let joined = (i > 0 && continues_heading(i, i - 1))
+                || (i + 1 < lines.len() && continues_heading(i, i + 1));
+            if wordless && !joined {
+                ""
+            } else {
+                proposed[i]
+            }
+        })
+        .collect()
+}
+
+/// Farthest apart two lines of one wrapped heading sit.
+fn heading_merge_gap(body_fs: f64) -> f64 {
+    (body_fs * 3.0).max(30.0)
+}
+
 // ---------------------------------------------------------------------------
 // Block merging
 // ---------------------------------------------------------------------------
@@ -397,7 +490,7 @@ fn merge_consecutive_headings(blocks: Vec<ContentBlock>, body_fs: f64) -> Vec<Co
     static HEADING_RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^(#{1,6} )").unwrap());
     let heading_re = &*HEADING_RE;
-    let max_gap = (body_fs * 3.0).max(30.0);
+    let max_gap = heading_merge_gap(body_fs);
     let mut merged: Vec<ContentBlock> = Vec::new();
     let mut cur = blocks[0].clone();
 
@@ -537,8 +630,9 @@ pub fn render_page_content(
         .any(|tb| super::math::writes_greek(&tb.text));
 
     // Free text lines, including headings: math runs render as $LaTeX$.
-    for line in group_free_text_into_lines(free_text_boxes) {
-        let prefix = heading_prefix(line.font_size, body_fs, line.is_bold);
+    let lines = group_free_text_into_lines(free_text_boxes);
+    let prefixes = heading_prefixes(&lines, body_fs);
+    for (line, prefix) in lines.iter().zip(prefixes) {
         let content = super::math::render_line_with_math(&line.text, greek_prose, escape_free_text);
         blocks.push(ContentBlock {
             top_y: line.top_y,
@@ -962,6 +1056,100 @@ mod tests {
         ];
         let result = render_page_content(&boxes, &[], &[], None);
         assert!(result.contains("# Big Title"));
+    }
+
+    #[test]
+    fn large_lines_without_words_are_not_headings() {
+        reset_id();
+        let boxes = vec![
+            bx_font("Body text", 400.0, 9.0),
+            bx_font("More body text", 380.0, 9.0),
+            bx_font("Still body text", 360.0, 9.0),
+            bx_font("Body text again", 340.0, 9.0),
+            bx_font("And again", 320.0, 9.0),
+            bx_font("And once more", 300.0, 9.0),
+            bx_font("1250.00", 600.0, 20.0),
+            bx_font("סכום 310.25 94.10", 560.0, 14.0),
+            bx_font("2024 Annual Report", 520.0, 20.0),
+            bx_font("3", 480.0, 20.0),
+            bx_font("March 21, 2023", 440.0, 20.0),
+            // Clear of every worded heading, so nothing vouches for them.
+            bx_font("□", 150.0, 20.0),
+            bx_font("0 125 250 375 500", 100.0, 14.0),
+        ];
+        let result = render_page_content(&boxes, &[], &[], None);
+        assert!(!result.contains("# 1250.00"), "{result}");
+        assert!(!result.contains("# סכום"), "{result}");
+        assert!(result.contains("# 2024 Annual Report"), "{result}");
+        assert!(result.contains("\n\n□\n\n"), "{result}");
+        assert!(result.ends_with("\n\n0 125 250 375 500"), "{result}");
+        // A bare number and a date keep the size rule's verdict.
+        assert!(result.contains("# 3"), "{result}");
+        assert!(result.contains("# March 21, 2023"), "{result}");
+    }
+
+    #[test]
+    fn only_decimal_amounts_make_a_line_of_amounts() {
+        assert!(is_line_of_amounts("1250.00"));
+        assert!(is_line_of_amounts(".00"));
+        assert!(is_line_of_amounts("1,250.00 310.25"));
+        assert!(is_line_of_amounts("Net 1250.00 310.25"));
+        assert!(is_line_of_amounts("12,50%"));
+        assert!(is_line_of_amounts("310.25₪ (94.10)"));
+        for heading in ["3", "1.2", "2023", "1.2 Results", "Total 1250.00"] {
+            assert!(!is_line_of_amounts(heading), "{heading}");
+        }
+    }
+
+    #[test]
+    fn a_line_has_no_words_without_a_letter_or_a_section_number() {
+        for wordless in [
+            "576772206016",
+            "0 800 119 039",
+            "0 125 250 375 500",
+            "□",
+            "{",
+            "1999 - 2003",
+        ] {
+            assert!(has_no_words(wordless), "{wordless}");
+        }
+        for worded in [
+            "3",
+            "12",
+            "5.",
+            "1.2",
+            "2023",
+            "§ 570.6",
+            "Chapter 1",
+            "March 21, 2023",
+            "第3章",
+        ] {
+            assert!(!has_no_words(worded), "{worded}");
+        }
+    }
+
+    #[test]
+    fn a_wordless_line_stays_in_the_heading_it_continues() {
+        reset_id();
+        let boxes = vec![
+            bx_font("Body line 1", 300.0, 9.0),
+            bx_font("Body line 2", 280.0, 9.0),
+            bx_font("Body line 3", 260.0, 9.0),
+            bx_font("Registrations by County", 620.0, 20.0),
+            bx_font("1999 - 2003", 600.0, 20.0),
+            bx_font("1999 - 2003", 450.0, 20.0),
+        ];
+        let result = render_page_content(&boxes, &[], &[], None);
+        assert!(
+            result.contains("# Registrations by County 1999 - 2003"),
+            "{result}"
+        );
+        // The same line standing alone is not a heading.
+        assert_eq!(
+            result.lines().filter(|l| l.starts_with('#')).count(),
+            1,
+            "{result}"
+        );
     }
 
     #[test]
